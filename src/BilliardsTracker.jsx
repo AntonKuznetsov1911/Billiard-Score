@@ -2510,7 +2510,7 @@ export default function BilliardsTracker({ workspace }) {
                                   {activeGame.scores[pid] || 0}
                                 </div>
                               </span>
-                              {kolhoz && kolhoz.rounds.length > 0 && (
+                              {kolhoz && (
                                 <div style={{ ...styles.fsTotal, color: kTotals[pid] > 0 ? "#9BE3B0" : kTotals[pid] < 0 ? "#F2A99C" : "#F3EBDA" }}>
                                   итого {signed(kTotals[pid] || 0)}
                                 </div>
@@ -2598,21 +2598,19 @@ export default function BilliardsTracker({ workspace }) {
                         </button>
                       </div>
                       <KolhozChain order={kolhoz.order} nameById={nameById} playerColor={playerColor} />
-                      {kolhoz.rounds.length > 0 && (
-                        <div style={{ marginTop: "8px" }}>
-                          <div style={{ ...styles.hint, margin: "0 0 4px" }}>Итого за {kolhoz.rounds.length + 1} кр.:</div>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                            {activeGame.participants.map((pid) => (
-                              <span key={pid} style={{ ...styles.playerChip, padding: "4px 10px", fontSize: "12.5px" }}>
-                                <PlayerBall color={playerColor(pid)} size={10} /> {nameById(pid)}{" "}
-                                <strong style={{ color: kTotals[pid] > 0 ? "#3E9B5C" : kTotals[pid] < 0 ? COLORS.danger : undefined }}>
-                                  {signed(kTotals[pid] || 0)}
-                                </strong>
-                              </span>
-                            ))}
-                          </div>
+                      <div style={{ marginTop: "8px" }}>
+                        <div style={{ ...styles.hint, margin: "0 0 4px" }}>Итого за {roundNo} кр.:</div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                          {activeGame.participants.map((pid) => (
+                            <span key={pid} style={{ ...styles.playerChip, padding: "4px 10px", fontSize: "12.5px" }}>
+                              <PlayerBall color={playerColor(pid)} size={10} /> {nameById(pid)}{" "}
+                              <strong style={{ color: kTotals[pid] > 0 ? "#3E9B5C" : kTotals[pid] < 0 ? COLORS.danger : undefined }}>
+                                {signed(kTotals[pid] || 0)}
+                              </strong>
+                            </span>
+                          ))}
                         </div>
-                      )}
+                      </div>
                     </div>
                   )}
                   {activeGame.breakerId && (

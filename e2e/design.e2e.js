@@ -100,14 +100,47 @@ test("statistical summaries and detailed views remain available without a long d
   await expect(page.getByRole("heading",{name:"Достижения",exact:true})).toBeVisible();
 });
 
-test("kolhoz stays functional in the new setup and an ordinary score view", async ({page}) => {
+test("kolhoz shows live net totals alongside round scores from the first shot", async ({page}) => {
   await seed(page); await open(page);
   await page.getByRole("button",{name:"Колхоз",exact:true}).click();
-  for(const name of ["Антон","Игорь","Алексей"]) await page.getByRole("button",{name,exact:true}).click();
+  const names = ["Антон", "Игорь", "Алексей"];
+  const click = name => page.getByRole("button", { name, exact: true }).click();
+  const checkTotals = async (...totals) => {
+    for (const [i, name] of names.entries()) {
+      await expect(page.getByText(`${name} ${totals[i]}`, { exact: true })).toBeVisible();
+    }
+  };
+  for (const name of names) await click(name);
   await page.getByRole("button",{name:"Начать партию",exact:true}).click();
+  await checkTotals("0", "0", "0");
   await page.getByRole("button",{name:"Добавить: Антон",exact:true}).click();
+  await checkTotals("+1", "0", "-1");
   await expect.poll(async()=>(await stored(page)).activeGames[0]?.scores.p1).toBe(1);
-  await expect(page.getByRole("button",{name:/Смена позиций/})).toBeVisible();
+  await click("3");
+  await click("Добавить: Игорь");
+  await checkTotals("-2", "+3", "-1");
+  await click("6");
+  await click("Добавить: Алексей");
+  await checkTotals("-2", "-3", "+5");
+  await page.getByRole("button", { name: /Крупный режим/ }).click();
+  await expect(page.getByLabel("Счёт: Алексей", { exact: true })).toHaveText("6");
+  await expect(page.getByText("итого +5", { exact: true })).toBeVisible();
+  await click("↶ Отменить");
+  await expect(page.getByText("итого -1", { exact: true })).toBeVisible();
+  await click("▣ Обычный");
+  await checkTotals("-2", "+3", "-1");
+  await click("Счёт: Антон");
+  await page.locator(".wheel-scroll").getByText("2", { exact: true }).click();
+  await expect(page.getByLabel("Счёт: Антон", { exact: true })).toHaveText("2");
+  await click("Готово");
+  await checkTotals("-1", "+3", "-2");
+  await page.getByRole("button", { name: /Смена позиций/ }).click();
+  await click("Начать круг 2");
+  await expect(page.locator('[aria-label^="Счёт:"]')).toHaveText(["0", "0", "0"]);
+  await checkTotals("-1", "+3", "-2");
+  await click("1");
+  await click("Добавить: Антон");
+  await checkTotals("0", "+2", "-2");
 });
 
 test("club login and policy controls are still reachable from the club page", async ({page}) => {
