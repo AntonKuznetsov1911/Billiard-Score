@@ -102,7 +102,9 @@ import {
   IconDice,
 } from "./ui/icons.jsx";
 import { ScoreWheel } from "./ui/ScoreWheel.jsx";
-import { KolhozTable, KolhozChain } from "./ui/KolhozTable.jsx";
+import { KolhozChain } from "./ui/KolhozTable.jsx";
+import { KolhozResults } from "./ui/KolhozResults.jsx";
+import { kolhozExportBalance, matchShownScores } from "./kolhozResults.js";
 import { Confetti, DisciplineGate, TableArt } from "./ui/Scenery.jsx";
 import { SyncBadge } from "./ui/SyncBadge.jsx";
 import { listSafetyCopies, saveSafetyCopy, maybeAutoSafetyCopy, deleteSafetyCopy } from "./safety.js";
@@ -972,14 +974,15 @@ export default function BilliardsTracker({ workspace }) {
     updateCurrentGame((g) => (canUndoGame(g) ? undoGameEvent(g) : g));
   };
 
-  // Kolhoz "Смена позиций": the round's score is kept and scoring goes on in a
-  // new circle. Before anything is scored the current circle can be edited.
-  const openKolhozPositions = () => {
+  const hasKolhozPoints = (g) => Object.values(g.scores).some((v) => v > 0);
+  const openKolhozPositions = (next = false) => {
     const g = activeGameNow();
-    if (!g || !g.kolhoz) return;
-    const played = Object.values(g.scores).some((v) => v > 0);
+    if (!g?.kolhoz || (next && !hasKolhozPoints(g))) return;
+    haptic("light");
     setKolhozPick(null);
-    setKolhozDraft({ order: played ? kolhozSuggestOrder(g.kolhoz.order) : [...g.kolhoz.order], next: played });
+    setKolhozDraft({ gameId: g.id, round: g.kolhoz.rounds.length, order: next
+      ? kolhozSuggestOrder(g.kolhoz.order)
+      : [...g.kolhoz.order], next });
   };
 
   const tapKolhozSeat = (i) => {
@@ -995,8 +998,11 @@ export default function BilliardsTracker({ workspace }) {
   const confirmKolhozPositions = () => {
     if (!kolhozDraft) return;
     haptic("medium");
-    const { order, next } = kolhozDraft;
-    updateCurrentGame((g) => (next ? startKolhozRound(g, order) : setKolhozOrder(g, order)));
+    const { gameId, round, order, next } = kolhozDraft;
+    updateCurrentGame((g) => {
+      if (!g.kolhoz || g.id !== gameId || g.kolhoz.rounds.length !== round || (next && !hasKolhozPoints(g))) return g;
+      return next ? startKolhozRound(g, order) : setKolhozOrder(g, order);
+    });
     setKolhozDraft(null);
     setKolhozPick(null);
   };
@@ -1128,7 +1134,7 @@ export default function BilliardsTracker({ workspace }) {
       participants: g.participants,
       scores: finalScores,
       kolhozNet: kNet,
-      kolhozRounds: kRounds ? kRounds.length : 0,
+      kolhozRounds: kRounds,
       durationMs,
       solo,
       mode: g.mode || null,
@@ -1215,14 +1221,21 @@ export default function BilliardsTracker({ workspace }) {
 
   const shareVictory = async () => {
     if (!victory) return;
-    const names = victory.participants.map((pid) => `${nameById(pid)} ${victory.scores[pid] || 0}`).join(" : ");
+    const shownScores = matchShownScores(victory);
+    const names = victory.participants.map((pid) => `${nameById(pid)} ${shownScores[pid] || 0}`).join(" : ");
     const gm = victory.mode ? RUSSIAN_MODES[victory.mode] : null;
+    const balances = kolhozExportBalance(victory);
+    const balanceText = balances && victory.participants.map((pid) => {
+      const n = balances[pid] || 0;
+      return `${nameById(pid)} ${n > 0 ? "+" : ""}${n}`;
+    }).join(" · ");
     const lines = [
       "🎱 Твой бильярд",
       victory.solo
         ? `Тренировка: ${nameById(victory.participants[0])} — ${victory.scores[victory.participants[0]] || 0} шаров`
         : `🏆 Победа: ${nameById(victory.winnerId)}`,
-      !victory.solo ? `Счёт: ${names}` : "",
+      !victory.solo ? `${victory.mode === "kolhoz" ? "Набрано очков" : "Счёт"}: ${names}` : "",
+      balanceText ? `Итоговый баланс (очки): ${balanceText}` : "",
       gm ? `Режим: ${gm.name} (${gm.alias})` : GAME_TYPES[victory.gameType].label,
       victory.durationMs ? `Время: ${formatDuration(victory.durationMs)}` : "",
       victory.breakerId
@@ -1721,6 +1734,7 @@ export default function BilliardsTracker({ workspace }) {
     () => data.matches.find((m) => m.id === selectedMatchId) || null,
     [data.matches, selectedMatchId]
   );
+  const selectedMatchScores = matchShownScores(selectedMatch);
 
   const exportCsv = async () => {
     const rows = sortedHistory.map((m) => ({
@@ -2208,7 +2222,7 @@ export default function BilliardsTracker({ workspace }) {
                     <div style={{ ...styles.breakerBanner, textAlign: "left" }}>
                       <div style={{ fontWeight: 700, marginBottom: "4px" }}>Кто кому забивает (по порядку выбора):</div>
                       <KolhozChain order={selected} nameById={nameById} playerColor={playerColor} />
-                      <div style={{ ...styles.hint, margin: "6px 0 0" }}>Порядок можно поменять в любой момент кнопкой «Смена позиций».</div>
+                      <div style={{ ...styles.hint, margin: "6px 0 0" }}>«Смена позиций» исправляет текущий порядок. Для нового круга используйте отдельную кнопку.</div>
                     </div>
                   )}
                   {!isKolhoz && (selected.length === 4 || selected.length === 8) && (
@@ -2409,6 +2423,8 @@ export default function BilliardsTracker({ workspace }) {
                 const kolhoz = activeGame.kolhoz || null;
                 const kTotals = kolhoz ? gameStandings(activeGame) : null;
                 const roundNo = kolhoz ? kolhoz.rounds.length + 1 : 0;
+                const nextRoundLabel = `Начать ${roundNo + 1}-й круг`;
+                const canAdvance = kolhoz && hasKolhozPoints(activeGame);
                 const signed = (v) => (v > 0 ? `+${v}` : `${v}`);
                 const step = isPoints ? ballValue : 1;
 
@@ -2424,22 +2440,28 @@ export default function BilliardsTracker({ workspace }) {
                         {kolhoz && <span style={styles.fsRoundTag}>Круг {roundNo}</span>}
                         {club && <SyncBadge status={isOffline ? "offline" : clubSync} dotOnly />}
                         <span style={{ flex: 1 }} />
-                        {kolhoz && (
-                          <button style={styles.fsTopBtn} onClick={openKolhozPositions} aria-label="Смена позиций">
-                            ⇄ Позиции
-                          </button>
+                        {!kolhoz && (
+                          <button style={{ ...styles.fsTopBtn, opacity: canUndoGame(activeGame) ? 1 : 0.4 }}
+                            disabled={!canUndoGame(activeGame)} onClick={undoLast}>↶ Отменить</button>
                         )}
-                        <button
-                          style={{ ...styles.fsTopBtn, opacity: canUndoGame(activeGame) ? 1 : 0.4 }}
-                          disabled={!canUndoGame(activeGame)}
-                          onClick={undoLast}
-                        >
-                          ↶ Отменить
-                        </button>
                         <button style={styles.fsFinishBtn} onClick={attemptFinish}>
                           Завершить
                         </button>
                       </div>
+                      {kolhoz && (
+                        <div className="kolhoz-big-actions">
+                          <button style={styles.fsTopBtn} onClick={() => openKolhozPositions(false)}>Смена позиций</button>
+                          <button style={{ ...styles.fsTopBtn, opacity: canAdvance ? 1 : 0.5 }} disabled={!canAdvance}
+                            onClick={() => openKolhozPositions(true)}>{nextRoundLabel}</button>
+                          <details className="kolhoz-big-menu">
+                            <summary style={styles.fsTopBtn} aria-label="Ещё действия">Ещё</summary>
+                            <div>
+                              <button style={styles.diceBtn} disabled={!canUndoGame(activeGame)} onClick={undoLast}>Отменить последнее действие</button>
+                            </div>
+                          </details>
+                          {!canAdvance && <small className="kolhoz-next-hint">Добавьте очки, чтобы начать следующий круг.</small>}
+                        </div>
+                      )}
                       {isPoints && (
                         <div style={styles.fsBallStrip} role="group" aria-label="Номинал шара">
                           {Array.from({ length: 15 }, (_, i) => i + 1).map((v) => (
@@ -2593,7 +2615,7 @@ export default function BilliardsTracker({ workspace }) {
                     <div style={{ ...styles.breakerBanner, textAlign: "left" }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "6px" }}>
                         <strong>Круг {roundNo} · кто кому забивает</strong>
-                        <button style={{ ...styles.diceBtn, padding: "6px 10px", fontSize: "11.5px" }} onClick={openKolhozPositions}>
+                        <button style={{ ...styles.diceBtn, padding: "6px 10px", fontSize: "11.5px" }} onClick={() => openKolhozPositions(false)}>
                           ⇄ Смена позиций
                         </button>
                       </div>
@@ -2682,12 +2704,12 @@ export default function BilliardsTracker({ workspace }) {
                             style={styles.scoreBtnMinus}
                             onClick={(e) => {
                               e.stopPropagation();
-                              addPoint(pid, -1);
+                              addPoint(pid, kolhoz ? -ballValue : -1);
                             }}
                             disabled={(activeGame.scores[pid] || 0) <= 0}
-                            aria-label={`Убрать у ${nameById(pid)}`}
+                            aria-label={`Убрать у ${nameById(pid)}${kolhoz ? `: ${ballValue} очк.` : ""}`}
                           >
-                            −
+                            −{kolhoz ? ` ${ballValue}` : ""}
                           </button>
                         <span
                           key={scorePulse.pid === pid ? scorePulse.ts : "s"}
@@ -2724,18 +2746,23 @@ export default function BilliardsTracker({ workspace }) {
                       </div>
                     ))}
                   </div>
-                  <button
-                    style={{ ...styles.diceBtn, marginTop: "12px", width: "100%" }}
-                    disabled={!canUndoGame(activeGame)}
-                    onClick={undoLast}
-                  >
-                    ↶ Отменить последнее действие
-                  </button>
+                  {kolhoz ? (
+                    <>
+                      <button style={{ ...styles.diceBtn, marginTop: "12px", width: "100%", opacity: canAdvance ? 1 : 0.5 }}
+                        disabled={!canAdvance} onClick={() => openKolhozPositions(true)}>{nextRoundLabel}</button>
+                      {!canAdvance && <p style={styles.hint}>Добавьте очки, чтобы начать следующий круг.</p>}
+                    </>
+                  ) : (
+                    <button style={{ ...styles.diceBtn, marginTop: "12px", width: "100%" }}
+                      disabled={!canUndoGame(activeGame)} onClick={undoLast}>↶ Отменить последнее действие</button>
+                  )}
                   <div style={styles.gameActions}>
                     <button style={styles.finishBtn} onClick={attemptFinish}>
                       Завершить партию
                     </button>
-                    <details className="game-actions"><summary>Ещё действия ···</summary><button style={styles.cancelBtn} onClick={cancelGame}>
+                    <details className="game-actions"><summary>Ещё действия ···</summary>
+                      {kolhoz && <button style={styles.diceBtn} disabled={!canUndoGame(activeGame)} onClick={undoLast}>Отменить последнее действие</button>}
+                      <button style={styles.cancelBtn} onClick={cancelGame}>
                       Отменить партию
                     </button></details>
                   </div>
@@ -3502,6 +3529,7 @@ export default function BilliardsTracker({ workspace }) {
               </>
             ) : (
               <>
+                {selectedMatch.mode === "kolhoz" && <p style={styles.modalHint}>Набрано очков за партию:</p>}
                 <div style={styles.modalScores}>
                   {selectedMatch.participants.map((pid) => (
                     <div key={pid} style={styles.modalRow}>
@@ -3510,7 +3538,7 @@ export default function BilliardsTracker({ workspace }) {
                         {pid === selectedMatch.breakerId && <BreakMark potted={selectedMatch.breakerPotted} />}
                         {pid === selectedMatch.winnerId ? <IconTrophy size={12} /> : ""}
                       </span>
-                      <span style={styles.mono}>{(selectedMatch.scores && selectedMatch.scores[pid]) || 0}</span>
+                      <span style={styles.mono}>{selectedMatchScores[pid] || 0}</span>
                     </div>
                   ))}
                 </div>
@@ -3534,27 +3562,9 @@ export default function BilliardsTracker({ workspace }) {
                       : ""}
                   </p>
                 )}
-                {selectedMatch.settlement && (
-                  <>
-                    <p style={styles.modalHint}>Круговой расчёт (разница очков между парами):</p>
-                    <KolhozTable
-                      participants={selectedMatch.participants}
-                      settlement={selectedMatch.settlement}
-                      nameById={nameById}
-                      playerColor={playerColor}
-                    />
-                  </>
-                )}
-                {selectedMatch.kolhozRounds && selectedMatch.kolhozRounds.length > 0 && (
-                  <p style={styles.modalHint}>
-                    Сыграно кругов: {selectedMatch.kolhozRounds.length}. Итог:{" "}
-                    {selectedMatch.participants
-                      .map((pid) => {
-                        const v = (selectedMatch.kolhozNet && selectedMatch.kolhozNet[pid]) || 0;
-                        return `${nameById(pid)} ${v > 0 ? `+${v}` : v}`;
-                      })
-                      .join(" · ")}
-                  </p>
+                {selectedMatch.mode === "kolhoz" && (selectedMatch.settlement || selectedMatch.kolhozRounds?.length > 0) && (
+                  <KolhozResults key={selectedMatch.id} participants={selectedMatch.participants} settlement={selectedMatch.settlement}
+                    rounds={selectedMatch.kolhozRounds} nameById={nameById} playerColor={playerColor} />
                 )}
                 <div style={{ display: "flex", gap: "8px", marginTop: "16px" }} className="no-print">
                   <button style={{ ...styles.diceBtnSolid, flex: 1 }} onClick={() => startEditMatch(selectedMatch)}>
@@ -3607,19 +3617,24 @@ export default function BilliardsTracker({ workspace }) {
                 </>
               )}
             </h2>
-            <div style={{ fontFamily: "'Space Mono', monospace", fontSize: "46px", fontWeight: 700, margin: "10px 0", textShadow: "0 2px 8px rgba(0,0,0,0.4)" }}>
-              {victory.kolhozNet
-                ? victory.participants.map((pid) => ((victory.kolhozNet[pid] || 0) > 0 ? `+${victory.kolhozNet[pid]}` : victory.kolhozNet[pid] || 0)).join(" : ")
-                : victory.participants.map((pid) => victory.scores[pid] || 0).join(" : ")}
-            </div>
-            <p style={{ ...styles.hint, color: "#E7DCC0" }}>
-              {victory.participants.map((pid, i) => (
-                <span key={pid}>
-                  <PlayerBall color={playerColor(pid)} size={12} /> {nameById(pid)}
-                  {i < victory.participants.length - 1 ? "  ·  " : ""}
-                </span>
-              ))}
-            </p>
+            {victory.mode === "kolhoz" && victory.settlement ? (
+              <KolhozResults key={victory.matchId} participants={victory.participants} settlement={victory.settlement}
+                rounds={victory.kolhozRounds} nameById={nameById} playerColor={playerColor} />
+            ) : (
+              <>
+                <div style={{ fontFamily: "'Space Mono', monospace", fontSize: "46px", fontWeight: 700, margin: "10px 0", textShadow: "0 2px 8px rgba(0,0,0,0.4)" }}>
+                  {victory.participants.map((pid) => victory.scores[pid] || 0).join(" : ")}
+                </div>
+                <p style={{ ...styles.hint, color: "#E7DCC0" }}>
+                  {victory.participants.map((pid, i) => (
+                    <span key={pid}>
+                      <PlayerBall color={playerColor(pid)} size={12} /> {nameById(pid)}
+                      {i < victory.participants.length - 1 ? "  ·  " : ""}
+                    </span>
+                  ))}
+                </p>
+              </>
+            )}
             {victory.durationMs > 0 && <p style={{ ...styles.hint, color: "#E7DCC0" }}>⏱ {formatDuration(victory.durationMs)}</p>}
             {victory.mode && RUSSIAN_MODES[victory.mode] && (
               <p style={{ ...styles.hint, color: "#E7DCC0" }}>
@@ -3655,17 +3670,6 @@ export default function BilliardsTracker({ workspace }) {
                     .join(" : ")}
                 </strong>
                 {victory.series.champion && <div style={{ marginTop: "4px" }}>Матч завершён — чемпион определён!</div>}
-              </div>
-            )}
-            {victory.settlement && (
-              <div style={{ ...styles.breakerBanner, marginTop: "10px", textAlign: "left" }}>
-                🧮 {victory.kolhozRounds ? `Расчёт за ${victory.kolhozRounds} кр.: + в строке — сколько игроку должен соперник из столбца` : "Круговой расчёт (разница очков между парами)"}
-                <KolhozTable
-                  participants={victory.participants}
-                  settlement={victory.settlement}
-                  nameById={nameById}
-                  playerColor={playerColor}
-                />
               </div>
             )}
             {victory.bracket && (
@@ -3819,8 +3823,10 @@ export default function BilliardsTracker({ workspace }) {
 
       {kolhozDraft && activeGame && activeGame.kolhoz && (
         <div style={styles.modalOverlay} onClick={() => setKolhozDraft(null)} className="no-print">
-          <div style={styles.modalCard} onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Смена позиций">
-            <h2 style={styles.h2}>{kolhozDraft.next ? `Смена позиций · круг ${activeGame.kolhoz.rounds.length + 2}` : "Порядок игроков"}</h2>
+          <div style={styles.modalCard} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="kolhoz-order-title">
+            <h2 id="kolhoz-order-title" style={styles.h2}>{kolhozDraft.next
+              ? `Порядок игроков · круг ${kolhozDraft.round + 2}`
+              : `Смена позиций · круг ${kolhozDraft.round + 1}`}</h2>
             {kolhozDraft.next && (
               <>
                 <p style={styles.modalHint}>Счёт круга {activeGame.kolhoz.rounds.length + 1} сохранится:</p>
@@ -3835,6 +3841,9 @@ export default function BilliardsTracker({ workspace }) {
                   ))}
                 </div>
               </>
+            )}
+            {!kolhozDraft.next && hasKolhozPoints(activeGame) && (
+              <p style={styles.modalHint}>Новый круг не начнётся. Очки останутся у тех, кто их набрал, но расчёт за текущий круг изменится по новому порядку соперников.</p>
             )}
             <p style={styles.modalHint}>
               Новый порядок — каждый забивает предыдущему (первый — последнему). Нажмите на двух игроков, чтобы поменять их местами.
@@ -3869,7 +3878,7 @@ export default function BilliardsTracker({ workspace }) {
             <KolhozChain order={kolhozDraft.order} nameById={nameById} playerColor={playerColor} size={12} />
             <div style={{ display: "flex", gap: "8px", marginTop: "14px" }}>
               <button style={{ ...styles.brassBtn, flex: 1 }} onClick={confirmKolhozPositions}>
-                {kolhozDraft.next ? `Начать круг ${activeGame.kolhoz.rounds.length + 2}` : "Сохранить порядок"}
+                {kolhozDraft.next ? `Начать ${kolhozDraft.round + 2}-й круг` : "Сохранить порядок"}
               </button>
               <button style={{ ...styles.cancelBtn, flex: 1 }} onClick={() => setKolhozDraft(null)}>
                 Отмена

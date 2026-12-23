@@ -862,7 +862,7 @@ export function startKolhozRound(g, newOrder) {
   return withScores({ ...g, kolhoz: { order: [...order], rounds: [...g.kolhoz.rounds, done].slice(-200) } });
 }
 
-// Only the order of a round that has no points yet can be changed in place.
+// Correct the current order without saving a round or changing any scorer's points.
 export function setKolhozOrder(g, newOrder) {
   if (!g || !g.kolhoz || newOrder.length !== g.kolhoz.order.length) return g;
   return { ...g, kolhoz: { ...g.kolhoz, order: [...newOrder] } };

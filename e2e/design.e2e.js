@@ -125,7 +125,8 @@ test("kolhoz shows live net totals alongside round scores from the first shot", 
   await page.getByRole("button", { name: /Крупный режим/ }).click();
   await expect(page.getByLabel("Счёт: Алексей", { exact: true })).toHaveText("6");
   await expect(page.getByText("итого +5", { exact: true })).toBeVisible();
-  await click("↶ Отменить");
+  await page.locator(".kolhoz-big-menu summary").click();
+  await click("Отменить последнее действие");
   await expect(page.getByText("итого -1", { exact: true })).toBeVisible();
   await click("▣ Обычный");
   await checkTotals("-2", "+3", "-1");
@@ -134,8 +135,8 @@ test("kolhoz shows live net totals alongside round scores from the first shot", 
   await expect(page.getByLabel("Счёт: Антон", { exact: true })).toHaveText("2");
   await click("Готово");
   await checkTotals("-1", "+3", "-2");
-  await page.getByRole("button", { name: /Смена позиций/ }).click();
-  await click("Начать круг 2");
+  await click("Начать 2-й круг");
+  await page.getByRole("dialog").getByRole("button", { name: "Начать 2-й круг", exact: true }).click();
   await expect(page.locator('[aria-label^="Счёт:"]')).toHaveText(["0", "0", "0"]);
   await checkTotals("-1", "+3", "-2");
   await click("1");

@@ -22,6 +22,7 @@ export function TrashCard({ trash, nameById, onRestore, styles }) {
             <li key={m.id} style={{ ...styles.historyItem, cursor: "default" }}>
               <div>
                 <div style={styles.historyPlayers}>
+                  {m.mode === "kolhoz" && "Набрано очков: "}
                   {m.participants.map((pid) => `${nameById(pid)} ${(m.scores && m.scores[pid]) || 0}`).join(" : ")}
                 </div>
                 <div style={styles.historyDate}>

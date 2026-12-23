@@ -191,7 +191,7 @@ test("two games at once: each table keeps its own score", async ({ page }) => {
   expect(s.activeGames[0].scores).toEqual({ p3: 0, p4: 2 });
 });
 
-test("kolhoz: rounds with position change, points by ball value", async ({ page }) => {
+for (const big of [false, true]) test(`kolhoz: round results after position change (${big ? "big" : "ordinary"} view)`, async ({ page }) => {
   await seed(page, base({ players: four.slice(0, 3).concat(four[3]), russianMode: "kolhoz" }));
   await openGame(page);
   for (const n of ["Ваня", "Сергей", "Антон"]) await page.getByRole("button", { name: n, exact: true }).click();
@@ -205,18 +205,143 @@ test("kolhoz: rounds with position change, points by ball value", async ({ page 
   await page.getByRole("button", { name: "Добавить: Ваня" }).click();
   await page.waitForTimeout(120);
   await page.getByRole("button", { name: "Добавить: Ваня" }).click();
-  await page.getByRole("button", { name: /Смена позиций/ }).click();
-  await page.getByRole("button", { name: "Начать круг 2" }).click();
+  // A nominated 3-point penalty must remove 3 in both interfaces; undo restores it.
+  if (big) {
+    await page.getByRole("button", { name: /Крупный режим/ }).click();
+    await page.getByRole("button", { name: "Убрать (ошибка/штраф): Ваня", exact: true }).click();
+    await expect.poll(async () => (await stored(page)).activeGames[0].scores.p4).toBe(3);
+    await page.locator(".kolhoz-big-menu summary").click();
+    await page.getByRole("button", { name: "Отменить последнее действие", exact: true }).click();
+    await ordinary(page);
+  } else {
+    await page.getByRole("button", { name: "Убрать у Ваня: 3 очк.", exact: true }).click();
+    await expect.poll(async () => (await stored(page)).activeGames[0].scores.p4).toBe(3);
+    await page.locator(".game-actions summary").click();
+    await page.getByRole("button", { name: "Отменить последнее действие", exact: true }).click();
+  }
+  await expect.poll(async () => (await stored(page)).activeGames[0].scores.p4).toBe(6);
+  if (big) await page.getByRole("button", { name: /Крупный режим/ }).click();
+  await page.getByRole("button", { name: "Начать 2-й круг", exact: true }).click();
+  await page.getByRole("dialog", { name: "Порядок игроков · круг 2" }).getByRole("button", { name: "Начать 2-й круг", exact: true }).click();
+  if (big) await ordinary(page);
   await expect.poll(async () => (await stored(page))?.activeGames?.[0]?.kolhoz?.rounds?.length).toBe(1);
   expect((await stored(page)).activeGames[0].kolhoz.order).toEqual(["p4", "p1", "p3"]);
   await expect.poll(() => scores(page)).toEqual(["0", "0", "0"]);
 
-  await page.getByRole("button", { name: "Завершить партию" }).click();
-  await expect(page.getByText(/Расчёт за 1 кр/)).toBeVisible();
+  if (big) {
+    await page.getByRole("button", { name: /Крупный режим/ }).click();
+    await page.getByRole("button", { name: "Завершить", exact: true }).click();
+  } else {
+    await page.getByRole("button", { name: "Завершить партию" }).click();
+  }
+  const result = page.getByRole("dialog", { name: "Итоги матча" });
+  await expect(result.getByRole("heading", { name: "Итог по игрокам" })).toBeVisible();
+  const debts = result.getByRole("region", { name: "Кто кому должен" });
+  await expect(debts.locator("li")).toHaveCount(1);
+  await expect(debts.locator("li")).toHaveText(/Антон.*Ваня.*6 очк/);
+  await result.getByText("Детали по кругам · 1", { exact: true }).click();
+  await result.getByText("Круг 1", { exact: true }).click();
+  await expect(result.getByText("Кто кому должен за круг")).toBeVisible();
+  await expect(result.locator(".kolhoz-round-amount").first()).toBeVisible();
+  await expect(result.getByRole("table")).toHaveCount(0);
   await page.getByRole("button", { name: /Завершить матч и перейти к статистике/ }).click();
   const m = (await stored(page)).matches[0];
   expect(m).not.toHaveProperty("stake");
   expect(m.kolhozNet).toEqual({ p4: 6, p1: -6, p3: 0 }); // Ваня забивал Антону
+});
+
+test("kolhoz: correcting a current order never advances the round", async ({ page }) => {
+  await seed(page, base({ players: four, russianMode: "kolhoz" }));
+  await openGame(page);
+  for (const n of ["Ваня", "Сергей", "Антон"]) await page.getByRole("button", { name: n, exact: true }).click();
+  await page.getByRole("button", { name: "Начать партию" }).click();
+  const next = n => page.getByRole("button", { name: `Начать ${n}-й круг`, exact: true });
+  const corrected = n => page.getByRole("dialog", { name: `Смена позиций · круг ${n}` });
+  const newRound = n => page.getByRole("dialog", { name: `Порядок игроков · круг ${n}` });
+  const g = async () => (await stored(page)).activeGames[0];
+  const positions = () => page.getByRole("button", { name: /Смена позиций/ }).click();
+  const choose = (modal, player) => modal.locator("button[aria-pressed]").filter({
+    has: page.locator("strong").filter({ hasText: new RegExp(`^${player}$`) }),
+  }).click();
+  await expect(next(2)).toBeDisabled();
+  await positions();
+  await choose(corrected(1), "Ваня"); await choose(corrected(1), "Антон");
+  await corrected(1).getByRole("button", { name: "Сохранить порядок" }).click();
+  await expect.poll(async () => (await g()).kolhoz.order).toEqual(["p1", "p3", "p4"]);
+  await expect(next(2)).toBeDisabled();
+
+  await page.getByRole("button", { name: "5", exact: true }).click();
+  await page.getByRole("button", { name: "Добавить: Ваня", exact: true }).click();
+  const before = await g();
+  await expect(page.getByText("Сергей -5", { exact: true })).toBeVisible();
+  await next(2).click();
+  await newRound(2).getByRole("button", { name: "Отмена", exact: true }).click();
+  expect(await g()).toEqual(before);
+
+  await positions();
+  await expect(corrected(1).getByText(/Очки останутся/)).toBeVisible();
+  await choose(corrected(1), "Ваня"); await choose(corrected(1), "Антон");
+  await corrected(1).getByRole("button", { name: "Сохранить порядок" }).click();
+  await expect.poll(async () => (await g()).kolhoz.order).toEqual(["p4", "p3", "p1"]);
+  expect((await g()).scores.p4).toBe(5);
+  expect((await g()).kolhoz.rounds).toEqual([]);
+  await expect(page.getByText("Антон -5", { exact: true })).toBeVisible();
+
+  await page.getByRole("button", { name: /Крупный режим/ }).click();
+  if (process.env.PW_KOLHOZ_SCREENSHOTS) await page.locator(".fs-overlay").screenshot({ path: process.env.PW_KOLHOZ_SCREENSHOTS + "/kolhoz-next-round-controls.png", animations: "disabled" });
+  await next(2).click(); await newRound(2).getByRole("button", { name: "Начать 2-й круг" }).click();
+  const after = await g();
+  expect(after.kolhoz.rounds).toEqual([{ order:["p4","p3","p1"], scores:before.scores }]);
+  expect(Object.values(after.scores)).toEqual([0,0,0]);
+  await expect(next(3)).toBeDisabled();
+  await ordinary(page);
+  await page.getByRole("button", { name: "Добавить: Антон", exact: true }).click();
+  await positions();
+  await choose(corrected(2), "Антон"); await choose(corrected(2), "Сергей");
+  await corrected(2).getByRole("button", { name: "Сохранить порядок" }).click();
+  expect((await g()).kolhoz.rounds).toEqual(after.kolhoz.rounds);
+  await next(3).click(); await newRound(3).getByRole("button", { name: "Начать 3-й круг" }).click();
+  await expect.poll(async () => (await g()).kolhoz.rounds.length).toBe(2);
+  expect((await g()).kolhoz.rounds[0]).toEqual(after.kolhoz.rounds[0]);
+  await expect(next(4)).toBeDisabled();
+});
+
+test("kolhoz: three-round mobile example displays exact pair debts", async ({ page }) => {
+  const matchPlayers = [
+    { id: "s", name: "Роман", color: "#677681" },
+    { id: "a", name: "Алексей", color: "#C54A3B" },
+    { id: "v", name: "Денис", color: "#396699" },
+  ];
+  const order = ["s", "a", "v"];
+  await seed(page, base({ players: matchPlayers, matches: [{
+    id: "kolhoz-three-round-demo", date: "2026-10-28T10:00:00Z", participants: order,
+    mode: "kolhoz", gameType: "russian", winnerId: "a", breakerId: "s",
+    scores: { s: 88, a: 86, v: 78 },
+    settlement: { s: { a: -86, v: 88 }, a: { s: 86, v: -78 }, v: { s: -88, a: 78 } },
+    kolhozRounds: [
+      { order, scores: { s: 29, a: 28, v: 26 } },
+      { order, scores: { s: 29, a: 29, v: 26 } },
+      { order, scores: { s: 30, a: 29, v: 26 } },
+    ],
+  }] }));
+  await openGame(page);
+  await page.locator("nav").getByRole("button", { name: "История" }).click();
+  await page.locator(".history-row").filter({ hasText: "Алексей" }).click();
+  const totals = page.getByRole("region", { name: "Итог по игрокам" });
+  await expect(totals.locator("li")).toHaveText([/Алексей.*\+8/, /Роман.*\+2/, /Денис.*−10/]);
+  const pairs = page.getByRole("region", { name: "Кто кому должен" });
+  await expect(pairs.locator("li")).toHaveText([/Роман.*Алексей.*86 очк/,/Денис.*Роман.*88 очк/,/Алексей.*Денис.*78 очк/]);
+  await expect.poll(() => page.locator(".kolhoz-results").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  if (process.env.PW_KOLHOZ_SCREENSHOTS) await page.locator(".kolhoz-results").screenshot({ path: process.env.PW_KOLHOZ_SCREENSHOTS + "/kolhoz-mobile-collapsed.png", animations: "disabled" });
+  await page.getByText("Детали по кругам · 3", { exact: true }).click();
+  await page.getByText("Круг 1", { exact: true }).click();
+  const first = page.locator(".kolhoz-round").first();
+  await expect(first.getByText("Кто кому должен за круг")).toBeVisible();
+  await expect(first.locator(".kolhoz-round-amount")).toHaveText([/29.*1/,/28.*\+2/,/26.*−3/]);
+  if (process.env.PW_KOLHOZ_SCREENSHOTS) await page.locator(".kolhoz-rounds").screenshot({ path: process.env.PW_KOLHOZ_SCREENSHOTS + "/kolhoz-mobile-expanded.png", animations: "disabled" });
+  await expect(page.getByText("Набрано очков за партию:", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Карточка результата", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Карточка результата" }).getByRole("img")).toBeVisible();
 });
 
 test("feedback form is in the «Ещё» tab", async ({ page }) => {
@@ -270,6 +395,11 @@ test("editing a kolhoz round updates the winner and pair totals together", async
   const m = (await stored(page)).matches[0];
   expect(m.kolhozNet).toEqual({ p1: 9, p2: 1, p3: -10 });
   expect(m.scores).toEqual({ p1: 10, p2: 1, p3: 0 });
+  const result = page.getByRole("region", { name: "Итог по игрокам" });
+  await expect(result.locator("li").first()).toHaveText(/Антон.*\+9/);
+  await page.getByText("Детали по кругам · 1", { exact: true }).click();
+  await page.getByText("Круг 1", { exact: true }).click();
+  await expect(page.getByText("Кто кому должен за круг")).toBeVisible();
 });
 
 test("password sign-in reports failure and clears the password; privacy remains accessible", async ({ page }) => {
