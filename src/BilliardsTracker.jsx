@@ -224,6 +224,9 @@ export default function BilliardsTracker({ workspace }) {
   const [editMatchId, setEditMatchId] = useState(null);
   const [editDraft, setEditDraft] = useState(null);
   const authSession = workspace.session;
+  const cloudAccount = !!authSession && !workspace.offlineProfile;
+  const cloudAllowed = useRef(cloudAccount);
+  cloudAllowed.current = cloudAccount;
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authStatus, setAuthStatus] = useState("idle"); // idle | sending | sent | verifying | error
@@ -375,13 +378,13 @@ export default function BilliardsTracker({ workspace }) {
   }, []);
 
   useEffect(() => {
-    if (!club || !clubTermsAccepted) return;
+    if (!cloudAccount || !club || !clubTermsAccepted) return;
     let active = true;
     setClubSync("pending");
     (async () => {
       try {
         const remote = await fetchClubState(club.id);
-        if (active && clubBlockRef.current !== club.id && remote && remote.data) {
+        if (active && cloudAllowed.current && clubBlockRef.current !== club.id && remote && remote.data) {
           const remoteData = normalizeData({ ...remote.data, updatedAt: remote.data.updatedAt || remote.updatedAt });
           // This device already synced with this club before — keep anything done
           // offline since then. Joining fresh, the club's data replaces personal data.
@@ -407,13 +410,13 @@ export default function BilliardsTracker({ workspace }) {
       // Merge rather than replace: another member's taps/matches are added to
       // ours, and an old echo of our own earlier push changes nothing (so the
       // score can't roll back and forth).
-      if (active && clubBlockRef.current !== club.id && remoteData) setData((prev) => cacheAcceptedState(mergeWithRemote(prev, remoteData)));
+      if (active && cloudAllowed.current && clubBlockRef.current !== club.id && remoteData) setData((prev) => cacheAcceptedState(mergeWithRemote(prev, remoteData)));
     });
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [club, clubTermsAccepted]);
+  }, [club, clubTermsAccepted, cloudAccount]);
 
   useEffect(() => {
     const tg = getTG();
@@ -473,7 +476,7 @@ export default function BilliardsTracker({ workspace }) {
 
   const requestPersonalSync = useCallback(async (snapshot) => {
     if (!authSession || club || !workspaceAliveRef.current) return;
-    if (workspace.offlineProfile) {
+    if (!cloudAllowed.current) {
       setPersonalSync("error"); setPersonalError("Открыта офлайн-копия аккаунта. После подключения к интернету подтвердите вход для синхронизации."); return;
     }
     if (personalBusyRef.current) { personalAgainRef.current = true; return; }
@@ -481,7 +484,7 @@ export default function BilliardsTracker({ workspace }) {
     setPersonalSync("pending");
     try {
       const merged = await pushPersonalState(authSession.user.id, snapshot || dataRef.current, mergeWithRemote);
-      if (!workspaceAliveRef.current) return;
+      if (!workspaceAliveRef.current || !cloudAllowed.current) return;
       setData(prev => cacheAcceptedState(mergeData(prev, merged)));
       setPersonalSync("synced"); setPersonalError("");
     } catch (error) {
@@ -510,9 +513,16 @@ export default function BilliardsTracker({ workspace }) {
     return () => { clearInterval(timer); window.removeEventListener("online", sync); window.removeEventListener("focus", sync); };
   }, [loaded, authSession?.user?.id, club, requestPersonalSync]);
 
+  useEffect(() => {
+    if (!cloudAccount && clubRetryRef.current) {
+      clearTimeout(clubRetryRef.current);
+      clubRetryRef.current = null;
+    }
+  }, [cloudAccount]);
+
   const pushToClub = useCallback(
     (next) => {
-      if (!club || !clubTermsAccepted || clubBlockRef.current === club.id) return;
+      if (!cloudAllowed.current || !club || !clubTermsAccepted || clubBlockRef.current === club.id) return;
       if (clubRetryRef.current) {
         clearTimeout(clubRetryRef.current);
         clubRetryRef.current = null;
@@ -521,17 +531,17 @@ export default function BilliardsTracker({ workspace }) {
       setClubSync("pending");
       pushClubState(club.id, next, mergeWithRemote)
         .then((merged) => {
-          if (!workspaceAliveRef.current || clubBlockRef.current === club.id) return;
-          setData((prev) => cacheAcceptedState(mergeData(prev, merged)));
           clubInFlightRef.current -= 1;
+          if (!workspaceAliveRef.current || !cloudAllowed.current || clubBlockRef.current === club.id) return;
+          setData((prev) => cacheAcceptedState(mergeData(prev, merged)));
           if (clubInFlightRef.current === 0 && !pendingPersistRef.current) {
             setClubSync("synced");
             setClubError("");
           }
         })
         .catch(() => {
-          if (!workspaceAliveRef.current || clubBlockRef.current === club.id) return;
           clubInFlightRef.current -= 1;
+          if (!workspaceAliveRef.current || !cloudAllowed.current || clubBlockRef.current === club.id) return;
           setClubSync("error");
           setClubError("Не удалось синхронизировать с клубом — повторим автоматически");
           // Retry with whatever the state is by then; nothing is lost meanwhile,
@@ -545,7 +555,7 @@ export default function BilliardsTracker({ workspace }) {
         });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [club, clubTermsAccepted]
+    [club, clubTermsAccepted, cloudAccount]
   );
 
   useEffect(() => {
@@ -1388,6 +1398,7 @@ export default function BilliardsTracker({ workspace }) {
       workspace.beforeSignOut();
       await clubSignOut();
     } catch {
+      workspace.signOutFailed?.();
       window.alert("Не удалось выйти из аккаунта. Проверьте соединение и попробуйте снова.");
     }
   };
@@ -1422,12 +1433,17 @@ export default function BilliardsTracker({ workspace }) {
     if (authSession) {
       workspace.beforeSignOut();
       try { await clubSignOut(); }
-      catch { setWipeBusy(false); window.alert("Не удалось выйти из аккаунта. Очистка не выполнена — повторите после проверки соединения."); return; }
+      catch {
+        setWipeBusy(false); workspace.signOutFailed?.();
+        window.alert("Не удалось выйти из аккаунта. Очистка не выполнена — повторите после проверки соединения.");
+        return;
+      }
     }
     await wipeLocalAndReload();
   };
 
   const deleteAccount = async () => {
+    if (!cloudAllowed.current) return;
     const typed = window.prompt(
       "Удалить аккаунт навсегда?\n\n• личные данные в облаке удалятся;\n• вы выйдете из всех клубов;\n• клубы, где вы единственный участник, удалятся вместе с данными;\n• общие данные других участников останутся;\n• локальные копии этого аккаунта удалятся;\n• гостевые данные и другие аккаунты останутся.\n\nЧтобы подтвердить, напишите: удалить"
     );
@@ -1444,6 +1460,7 @@ export default function BilliardsTracker({ workspace }) {
       window.location.reload();
     } catch (e) {
       workspaceAliveRef.current = true;
+      workspace.signOutFailed?.();
       setWipeBusy(false);
       window.alert(e.message || "Не удалось удалить аккаунт");
     }
@@ -1460,7 +1477,7 @@ export default function BilliardsTracker({ workspace }) {
   };
 
   const saveMyClubName = async () => {
-    if (!clubTermsAccepted) return;
+    if (!cloudAllowed.current || !clubTermsAccepted) return;
     if (!club) return;
     const n = rememberMyName();
     setNameMsg("");
@@ -1474,7 +1491,7 @@ export default function BilliardsTracker({ workspace }) {
   };
 
   useEffect(() => {
-    if (!club) {
+    if (!cloudAccount || !club) {
       setClubNameSaved(null);
       return;
     }
@@ -1490,10 +1507,10 @@ export default function BilliardsTracker({ workspace }) {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [club]);
+  }, [club, cloudAccount]);
 
   const handleCreateClub = async () => {
-    if (!clubTermsAccepted) return;
+    if (!cloudAllowed.current || !clubTermsAccepted) return;
     setClubBusy(true);
     setClubError("");
     try {
@@ -1527,7 +1544,7 @@ export default function BilliardsTracker({ workspace }) {
   };
 
   const openClubHistory = async () => {
-    if (!club) return;
+    if (!cloudAllowed.current || !club) return;
     setClubHistory(null);
     setClubHistoryError("");
     try {
@@ -1541,6 +1558,7 @@ export default function BilliardsTracker({ workspace }) {
   };
 
   const restoreClubSnapshot = async (h) => {
+    if (!cloudAllowed.current) return;
     if (!window.confirm(`Вернуть состояние клуба от ${new Date(h.saved_at).toLocaleString("ru-RU")} (${h.matches_count} парт.)? Текущее состояние тоже сохранится в истории.`)) return;
     setClubHistoryBusy(true);
     setClubHistoryError("");
@@ -1596,7 +1614,7 @@ export default function BilliardsTracker({ workspace }) {
   };
 
   const handleLeaveClub = async () => {
-    if (!club) return;
+    if (!cloudAllowed.current || !club) return;
     if (!window.confirm("Покинуть клуб? Локальные данные на этом устройстве останутся, но общий доступ прекратится.")) return;
     setClubBusy(true);
     try {
@@ -2047,7 +2065,7 @@ export default function BilliardsTracker({ workspace }) {
           <header style={{ ...styles.header, position: "relative" }} className="no-print">
             {club && (
               <div style={{ position: "absolute", right: "12px", top: "calc(6px + env(safe-area-inset-top))" }}>
-                <SyncBadge status={isOffline ? "offline" : clubSync} compact />
+                <SyncBadge status={isOffline || workspace.offlineProfile ? "offline" : clubSync} compact />
               </div>
             )}
             {!home && <div className="brand-row"><div><span className="brand-eyebrow">ТВОЙ БИЛЬЯРД</span><h1 className="page-heading">{tab === "play" ? "За столом" : tab === "history" ? "История" : tab === "rating" ? "Статистика" : ({account:"Аккаунт",club:"Клуб",appearance:"Вибрация",data:"Копии и экспорт",help:"Помощь",about:"О приложении"}[settingsPage] || "Ещё")}</h1></div></div>}
@@ -2438,7 +2456,7 @@ export default function BilliardsTracker({ workspace }) {
                           ▣ Обычный
                         </button>
                         {kolhoz && <span style={styles.fsRoundTag}>Круг {roundNo}</span>}
-                        {club && <SyncBadge status={isOffline ? "offline" : clubSync} dotOnly />}
+                        {club && <SyncBadge status={isOffline || workspace.offlineProfile ? "offline" : clubSync} dotOnly />}
                         <span style={{ flex: 1 }} />
                         {!kolhoz && (
                           <button style={{ ...styles.fsTopBtn, opacity: canUndoGame(activeGame) ? 1 : 0.4 }}
@@ -3163,9 +3181,9 @@ export default function BilliardsTracker({ workspace }) {
                     {authSession ? `${authSession.user.email || "Аккаунт"} · ${club ? `Клуб «${club.name}»` : "Личные данные"}` : "На этом устройстве · без аккаунта"}
                   </p>
                   {authSession ? <>
-                    {!club && <p role="status">{personalSync === "synced" ? "Личные данные сохранены в облаке" : personalSync === "pending" ? "Синхронизация личных данных…" : personalError}</p>}
+                    {!club && cloudAccount && <p role="status">{personalSync === "synced" ? "Личные данные сохранены в облаке" : personalSync === "pending" ? "Синхронизация личных данных…" : personalError}</p>}
                     <div style={styles.settingBtnRow}>
-                      {club ? <button style={styles.brassBtn} onClick={() => workspace.selectPersonal()}>Мои личные данные</button> : <button style={styles.ghostBtn} onClick={() => requestPersonalSync()}>Синхронизировать сейчас</button>}
+                      {club ? <button style={styles.brassBtn} onClick={() => workspace.selectPersonal()}>Мои личные данные</button> : cloudAccount && <button style={styles.ghostBtn} onClick={() => requestPersonalSync()}>Синхронизировать сейчас</button>}
                       {!club && workspace.availableClub && <button style={styles.brassBtn} onClick={() => workspace.selectClub(workspace.availableClub)}>Открыть клуб «{workspace.availableClub.name}»</button>}
                     </div>
                     <p style={styles.hint}>Личные партии и данные клуба хранятся раздельно. При выходе открываются данные без аккаунта; личные данные останутся в вашем профиле.</p>
@@ -3176,7 +3194,7 @@ export default function BilliardsTracker({ workspace }) {
                       try { takeSafetyCopy("before-guest-import"); updateData(prev => mergeData(prev, normalizeData(JSON.parse(raw)))); }
                       catch { window.alert("Не удалось прочитать данные на устройстве."); }
                     }}>Добавить данные без аккаунта</button>}
-                    {club && <button style={styles.ghostBtn} disabled={!clubTermsAccepted || clubSync !== "synced"} onClick={() => {
+                    {club && <button style={styles.ghostBtn} disabled={!cloudAccount || !clubTermsAccepted || clubSync !== "synced"} onClick={() => {
                       const raw = workspaceStorage(window.localStorage, workspaceId(authSession.user.id)).getItem(DATA_KEY);
                       if (!raw) return window.alert("Нет личных данных для копирования.");
                       if (!window.confirm("Скопировать личных игроков и партии в этот клуб? Их увидят все участники. Личный оригинал останется отдельно.")) return;
@@ -3267,9 +3285,13 @@ export default function BilliardsTracker({ workspace }) {
                       catch { setClubError("Не удалось снять блокировку"); }
                     }}>Снять блокировку</button></p>)}
                   </div>}
-                  {authSession && !club && (
+                  {workspace.offlineProfile && authSession && <>
+                    <p role="status" style={styles.hint}>Офлайн-копия аккаунта {authSession.user.email}. Игра сохраняется на устройстве; облако пока недоступно.</p>
+                    <button style={styles.ghostBtn} onClick={handleSignOut}>Выйти из аккаунта</button>
+                  </>}
+                  {cloudAccount && !club && (
                     <>
-                      <p style={styles.hint}>{workspace.offlineProfile ? "Офлайн-копия аккаунта" : "Вы вошли как"} {authSession.user.email}.</p>
+                      <p style={styles.hint}>Вы вошли как {authSession.user.email}.</p>
                       {clubError && <p style={{ ...styles.hint, color: COLORS.danger }}>{clubError}</p>}
                       <div style={{ marginTop: "10px" }}>
                         <p style={styles.hint}>Ваше имя в клубе (видно в истории изменений)</p>
@@ -3314,7 +3336,7 @@ export default function BilliardsTracker({ workspace }) {
                       </button>
                     </>
                   )}
-                  {authSession && club && (
+                  {cloudAccount && club && (
                     <>
                       <div style={{ ...styles.breakerBanner, textAlign: "left" }}>
                         Клуб: <strong>{club.name}</strong>
@@ -3378,7 +3400,7 @@ export default function BilliardsTracker({ workspace }) {
                 <p><a href="mailto:x9054074040@gmail.com" style={{ color: COLORS.brass }}>x9054074040@gmail.com</a></p>
               </div>)}</>
               {settingsPage === "help" && <>
-                {authSession && club && <div style={styles.card}><h2 style={styles.h2}>Безопасность клуба</h2><ClubSafetyCard club={club} styles={styles} onBlock={handleBlockClub} /></div>}
+                {cloudAccount && club && <div style={styles.card}><h2 style={styles.h2}>Безопасность клуба</h2><ClubSafetyCard club={club} styles={styles} onBlock={handleBlockClub} /></div>}
                 {clubError && <p role="alert" style={{ ...styles.hint, color: COLORS.danger }}>{clubError}</p>}
                 <FeedbackCard styles={styles} />
               </>}
@@ -3419,7 +3441,7 @@ export default function BilliardsTracker({ workspace }) {
                 <button style={{ ...styles.resetBtn, marginTop: "8px" }} onClick={deleteDeviceData} disabled={wipeBusy}>
                   Удалить мои данные с устройства
                 </button>
-                {authSession && (
+                {cloudAccount && (
                   <>
                     <p style={{ ...styles.hint, marginTop: "14px" }}>
                       Удалить аккаунт на сервере: выход из всех клубов, удаление клубов, где вы единственный участник.
@@ -3747,12 +3769,12 @@ export default function BilliardsTracker({ workspace }) {
         </div>
       )}
 
-      {clubHistory !== undefined && club && (
+      {cloudAccount && clubHistory !== undefined && club && (
         <ClubHistoryModal
           items={clubHistory}
           members={clubMembers}
           myId={authSession && authSession.user ? authSession.user.id : null}
-          isCreator={!!(authSession && authSession.user && club.created_by === authSession.user.id)}
+          isCreator={!!(cloudAccount && club.created_by === authSession.user.id)}
           busy={clubHistoryBusy}
           error={clubHistoryError}
           onRestore={restoreClubSnapshot}

@@ -17,41 +17,68 @@ export default function AccountWorkspace() {
   useEffect(() => {
     let alive = true;
     try { preserveLegacyClub(window.localStorage); } catch { setError('Не удалось сохранить данные прежней версии. Освободите место и перезапустите приложение.'); return; }
-    let authEvents = 0;
-    const offlineCopy = () => {
-      if (!alive || explicitSignOut.current || navigator.onLine || previousUser.current !== undefined) return;
+    let revision = 0;
+    let pending = false;
+    let retry;
+    const localCopy = () => {
+      if (!alive || explicitSignOut.current || previousUser.current === null) return;
       try {
         const identity = JSON.parse(window.localStorage.getItem('billiards-last-account') || 'null');
-        if (identity && typeof identity.id === 'string' && typeof identity.email === 'string') {
-          fallbackRef.current = true; setOfflineProfile(true);
-          previousUser.current = identity.id; setSession({ user: identity });
-        } else setSession(null);
-      } catch { setSession(null); }
+        if (identity && typeof identity.id === 'string' && identity.id && typeof identity.email === 'string'
+          && (previousUser.current === undefined || previousUser.current === identity.id)) {
+          setOfflineProfile(true);
+          previousUser.current = identity.id;
+          setSession({ user: identity });
+          return;
+        }
+      } catch { /* No readable local account. */ }
+      setSession(current => current === undefined ? null : current);
+      setOfflineProfile(true);
     };
     const apply = next => {
-      if (!alive) return;
-      if (!next && fallbackRef.current && !explicitSignOut.current && !navigator.onLine) return;
-      if (!next && !explicitSignOut.current && !navigator.onLine && previousUser.current === undefined) { offlineCopy(); return; }
+      clearTimeout(retry);
       const id = next?.user?.id ?? null;
       if (previousUser.current !== undefined && previousUser.current !== id) screenRef.current = true;
       previousUser.current = id;
-      fallbackRef.current = false; setOfflineProfile(false);
+      explicitSignOut.current = false;
+      setOfflineProfile(false);
       try {
-        if (next) {
-          explicitSignOut.current = false;
-          window.localStorage.setItem('billiards-last-account', JSON.stringify({ id, email: next.user.email || '' }));
-        } else window.localStorage.removeItem('billiards-last-account');
+        if (next) window.localStorage.setItem('billiards-last-account', JSON.stringify({ id, email: next.user.email || '' }));
+        else window.localStorage.removeItem('billiards-last-account');
       } catch { /* Account data is persisted separately and errors are reported there. */ }
       setSession(next);
     };
-    const off = onAuthChange(next => { authEvents++; apply(next); });
-    getSession().then(next => { if (!authEvents) apply(next); }).catch(() => { if (alive && !authEvents) { if (!navigator.onLine) offlineCopy(); else setError('Не удалось открыть аккаунт. Перезапустите приложение.'); } });
-    const fallbackTimer = setTimeout(offlineCopy, 2000);
-    const reconnect = () => getSession().then(apply).catch(() => {});
-    window.addEventListener('online', reconnect);
-    return () => { alive = false; off(); clearTimeout(fallbackTimer); window.removeEventListener('online', reconnect); };
+    const recheck = async () => {
+      if (!alive || pending) return;
+      pending = true;
+      const before = revision;
+      try {
+        const next = await getSession();
+        if (alive && before === revision && !explicitSignOut.current) apply(next);
+      } catch {
+        if (alive && before === revision) {
+          localCopy();
+          clearTimeout(retry);
+          retry = setTimeout(recheck, 10000);
+        }
+      } finally { pending = false; }
+    };
+    const off = onAuthChange((event, next) => {
+      // The SDK emits INITIAL_SESSION(null) for both an empty session and a
+      // failed refresh. Only the explicit read can distinguish them.
+      if (!alive || (event === 'INITIAL_SESSION' && !next)) return;
+      revision++;
+      apply(next);
+    });
+    recheck();
+    const fallbackTimer = setTimeout(() => { if (pending && revision === 0) localCopy(); }, 2000);
+    window.addEventListener('online', recheck);
+    return () => { alive = false; off(); clearTimeout(fallbackTimer); clearTimeout(retry); window.removeEventListener('online', recheck); };
   }, []);
   const userId = session?.user?.id;
+  const retryMembership = useRef(null);
+  const liveSession = useRef(false);
+  liveSession.current = !!session && !offlineProfile;
   useEffect(() => {
     let alive = true;
     setClub(null); setSelectedClub(null);
@@ -66,17 +93,25 @@ export default function AccountWorkspace() {
         }
       }
     } catch { /* Cloud membership will recover an unavailable local preference. */ }
-    const load = () => getMyClub().then(value => {
-      if (!alive || !value) return;
-      restoreLegacyClub(window.localStorage, userId, value.id);
-      setClub({ owner: userId, value });
-      preferences.setItem('billiards-known-club', JSON.stringify(value));
-    }).catch(() => {});
-    load();
+    const load = () => {
+      if (!liveSession.current) return;
+      getMyClub().then(value => {
+        if (!alive || !liveSession.current || !value) return;
+        restoreLegacyClub(window.localStorage, userId, value.id);
+        setClub({ owner: userId, value });
+        preferences.setItem('billiards-known-club', JSON.stringify(value));
+      }).catch(() => {});
+    };
+    retryMembership.current = load;
     window.addEventListener('online', load);
     window.addEventListener('focus', load);
-    return () => { alive = false; window.removeEventListener('online', load); window.removeEventListener('focus', load); };
+    return () => { alive = false; retryMembership.current = null; window.removeEventListener('online', load); window.removeEventListener('focus', load); };
   }, [userId]);
+  useEffect(() => {
+    if (!userId || offlineProfile) return;
+    // Re-run the existing guarded membership lookup when local-only mode ends.
+    retryMembership.current?.();
+  }, [userId, offlineProfile]);
   const activeClub = selectedClub && selectedClub.owner === userId ? selectedClub.club : null;
   const id = workspaceId(userId, activeClub?.id);
   const storage = useMemo(() => workspaceStorage(window.localStorage, id), [id]);
@@ -85,6 +120,7 @@ export default function AccountWorkspace() {
   const workspace = {
     id, storage, session, club: activeClub, initialAccount: screenRef.current, offlineProfile,
     beforeSignOut: () => { explicitSignOut.current = true; },
+    signOutFailed: () => { explicitSignOut.current = false; },
     availableClub: club && club.owner === userId ? club.value : null,
     selectClub: value => {
       if (value && blockedClubs(clubSafetyStorage, userId).some(item => item.id === value.id)) {
